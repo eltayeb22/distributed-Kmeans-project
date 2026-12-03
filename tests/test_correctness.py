@@ -1,0 +1,221 @@
+"""Automated correctness, edge-case, and fault-tolerance tests for Phase 1 K-Means."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from sklearn.cluster import KMeans as SklearnKMeans
+
+from src.data_generator import (
+    generate_dataset,
+    initialize_centers,
+    load_csv_dataset,
+)
+from src.problems.distributed import DistributedKMeans, run_distributed_kmeans
+from src.problems.multicore import run_multicore_kmeans, split_into_chunks
+from src.problems.sequential import run_sequential_kmeans
+
+
+@pytest.fixture(scope="module")
+def sample_problem() -> tuple[np.ndarray, np.ndarray]:
+    """Reproducible 10,000-point dataset and K=5 initial centroids."""
+    data = generate_dataset(n_samples=10_000, n_features=4, seed=123, n_centers=5)
+    initial_centers = initialize_centers(data, k=5, seed=456)
+    return data, initial_centers
+
+
+def test_data_generator_and_csv_loader(tmp_path: Path) -> None:
+    """Verify deterministic generation, initialization, and CSV loading."""
+    d1 = generate_dataset(n_samples=500, n_features=3, seed=7)
+    d2 = generate_dataset(n_samples=500, n_features=3, seed=7)
+    np.testing.assert_array_equal(d1, d2)
+    assert d1.shape == (500, 3)
+    assert d1.dtype == np.float64
+
+    c1 = initialize_centers(d1, k=4, seed=99)
+    c2 = initialize_centers(d1, k=4, seed=99)
+    np.testing.assert_array_equal(c1, c2)
+    assert c1.shape == (4, 3)
+
+    # Headerless CSV
+    no_header_csv = tmp_path / "no_header.csv"
+    np.savetxt(no_header_csv, d1[:20], delimiter=",")
+    loaded_no_header = load_csv_dataset(no_header_csv)
+    np.testing.assert_allclose(loaded_no_header, d1[:20], rtol=1e-12, atol=1e-12)
+
+    # Headered CSV
+    header_csv = tmp_path / "with_header.csv"
+    np.savetxt(header_csv, d1[:20], delimiter=",", header="f0,f1,f2", comments="")
+    loaded_header = load_csv_dataset(header_csv)
+    np.testing.assert_allclose(loaded_header, d1[:20], rtol=1e-12, atol=1e-12)
+
+
+def test_all_modes_match_each_other_and_sklearn(
+    sample_problem: tuple[np.ndarray, np.ndarray],
+) -> None:
+    """Sequential, multicore (static & dynamic), distributed, and sklearn must agree."""
+    data, initial_centers = sample_problem
+    k = initial_centers.shape[0]
+    tol = 1e-4
+    max_iter = 300
+
+    seq_res = run_sequential_kmeans(data, initial_centers, max_iter=max_iter, tol=tol)
+    mc_static = run_multicore_kmeans(
+        data,
+        initial_centers,
+        n_workers=2,
+        chunk_size=2_500,
+        scheduling="static",
+        max_iter=max_iter,
+        tol=tol,
+    )
+    mc_dynamic = run_multicore_kmeans(
+        data,
+        initial_centers,
+        n_workers=2,
+        chunk_size=1_000,
+        scheduling="dynamic",
+        max_iter=max_iter,
+        tol=tol,
+    )
+    dist_res = run_distributed_kmeans(
+        data,
+        initial_centers,
+        n_workers=2,
+        chunk_size=2_500,
+        max_iter=max_iter,
+        tol=tol,
+    )
+
+    sklearn_model = SklearnKMeans(
+        n_clusters=k,
+        init=initial_centers.copy(),
+        n_init=1,
+        max_iter=max_iter,
+        tol=tol,
+        algorithm="lloyd",
+    )
+    sklearn_model.fit(data)
+
+    for res in (seq_res, mc_static, mc_dynamic, dist_res):
+        assert res.converged is True
+        assert res.total_time > 0.0
+        assert len(res.iteration_times) == res.n_iterations
+        assert res.n_iterations == sklearn_model.n_iter_
+        np.testing.assert_allclose(
+            res.centers, sklearn_model.cluster_centers_, rtol=1e-10, atol=1e-10
+        )
+        np.testing.assert_allclose(
+            res.inertia, sklearn_model.inertia_, rtol=1e-10, atol=1e-10
+        )
+
+    # Cross-check parallel implementations directly against sequential baseline.
+    for parallel_res in (mc_static, mc_dynamic, dist_res):
+        assert parallel_res.n_iterations == seq_res.n_iterations
+        np.testing.assert_allclose(
+            parallel_res.centers, seq_res.centers, rtol=1e-11, atol=1e-11
+        )
+        np.testing.assert_allclose(
+            parallel_res.inertia, seq_res.inertia, rtol=1e-11, atol=1e-11
+        )
+        assert len(parallel_res.worker_times) >= 1
+        assert len(parallel_res.worker_timeline) > 0
+
+
+def test_uneven_chunk_sizes_preserve_all_points() -> None:
+    """Dataset sizes not divisible by chunk_size (10,003 / 1,000) must match exactly."""
+    data = generate_dataset(n_samples=10_003, n_features=3, seed=2025, n_centers=4)
+    initial_centers = initialize_centers(data, k=4, seed=2025)
+
+    chunks = split_into_chunks(data, chunk_size=1_000)
+    assert [len(c) for c in chunks] == [1_000] * 10 + [3]
+    assert sum(len(c) for c in chunks) == 10_003
+
+    seq_res = run_sequential_kmeans(data, initial_centers)
+    mc_static = run_multicore_kmeans(
+        data, initial_centers, n_workers=3, chunk_size=1_000, scheduling="static"
+    )
+    mc_dynamic = run_multicore_kmeans(
+        data, initial_centers, n_workers=3, chunk_size=1_000, scheduling="dynamic"
+    )
+    dist_res = run_distributed_kmeans(
+        data, initial_centers, n_workers=3, chunk_size=1_000
+    )
+
+    for res in (mc_static, mc_dynamic, dist_res):
+        assert res.n_iterations == seq_res.n_iterations
+        np.testing.assert_allclose(res.centers, seq_res.centers, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(res.inertia, seq_res.inertia, rtol=1e-11, atol=1e-11)
+
+
+def test_single_worker_edge_case() -> None:
+    """Single-worker multicore and distributed runs must match sequential output."""
+    data = generate_dataset(n_samples=2_505, n_features=3, seed=31, n_centers=3)
+    initial_centers = initialize_centers(data, k=3, seed=31)
+
+    seq_res = run_sequential_kmeans(data, initial_centers)
+    mc_single = run_multicore_kmeans(
+        data, initial_centers, n_workers=1, chunk_size=1_000, scheduling="static"
+    )
+    dist_single = run_distributed_kmeans(
+        data, initial_centers, n_workers=1, chunk_size=1_000
+    )
+
+    for res in (mc_single, dist_single):
+        assert res.n_iterations == seq_res.n_iterations
+        np.testing.assert_allclose(res.centers, seq_res.centers, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(res.inertia, seq_res.inertia, rtol=1e-11, atol=1e-11)
+
+
+def test_more_workers_than_chunks_edge_case() -> None:
+    """Using more workers than chunks (e.g., 6 workers for 3 chunks) must succeed."""
+    data = generate_dataset(n_samples=2_500, n_features=3, seed=77, n_centers=4)
+    initial_centers = initialize_centers(data, k=4, seed=77)
+
+    chunks = split_into_chunks(data, chunk_size=1_000)
+    assert len(chunks) == 3
+
+    seq_res = run_sequential_kmeans(data, initial_centers)
+    mc_res = run_multicore_kmeans(
+        data, initial_centers, n_workers=6, chunk_size=1_000, scheduling="dynamic"
+    )
+    dist_res = run_distributed_kmeans(
+        data, initial_centers, n_workers=6, chunk_size=1_000
+    )
+
+    for res in (mc_res, dist_res):
+        assert res.n_iterations == seq_res.n_iterations
+        np.testing.assert_allclose(res.centers, seq_res.centers, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(res.inertia, seq_res.inertia, rtol=1e-11, atol=1e-11)
+
+
+def test_distributed_fault_tolerance_recovery() -> None:
+    """Killing a Dask worker mid-computation must recover and yield exact centers."""
+    data = generate_dataset(n_samples=12_003, n_features=4, seed=909, n_centers=5)
+    initial_centers = initialize_centers(data, k=5, seed=909)
+
+    seq_res = run_sequential_kmeans(data, initial_centers)
+
+    runner = DistributedKMeans(n_workers=3, chunk_size=1_000)
+    fault_res = runner.simulate_fault_tolerance(
+        data, initial_centers, fault_iteration=0
+    )
+
+    assert fault_res.converged is True
+    assert fault_res.n_iterations == seq_res.n_iterations
+    np.testing.assert_allclose(
+        fault_res.centers, seq_res.centers, rtol=1e-11, atol=1e-11
+    )
+    np.testing.assert_allclose(
+        fault_res.inertia, seq_res.inertia, rtol=1e-11, atol=1e-11
+    )
+
+    assert len(fault_res.fault_events) == 1
+    event = fault_res.fault_events[0]
+    assert event["initial_worker_count"] == 3
+    assert event["remaining_worker_count"] == 2
+    assert event["fault_triggered_at"] >= 0.0
+    assert event["failure_detected_at"] >= event["fault_triggered_at"]
+    assert event["recovery_completed_at"] >= event["failure_detected_at"]

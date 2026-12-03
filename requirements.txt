@@ -1,0 +1,9 @@
+numpy
+pandas
+matplotlib
+plotly
+psutil
+dask[distributed]
+scikit-learn
+streamlit
+pytest
