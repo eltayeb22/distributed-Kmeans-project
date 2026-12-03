@@ -45,6 +45,26 @@ def split_into_chunks(data: np.ndarray, chunk_size: int) -> list[np.ndarray]:
     ]
 
 
+def split_imbalanced_chunks(data: np.ndarray, n_workers: int) -> list[np.ndarray]:
+    """Split ``data`` unevenly across ``n_workers`` to demonstrate load imbalance.
+
+    Assigns ~50% of points to the first partition (or ~80% when ``n_workers == 2``)
+    and splits the remaining points across the remaining workers.
+    """
+    n_samples = data.shape[0]
+    if n_workers <= 1 or n_samples <= 1:
+        return [np.ascontiguousarray(data)]
+
+    heavy_size = (n_samples * 4) // 5 if n_workers == 2 else n_samples // 2
+    heavy_size = max(1, min(n_samples - 1, heavy_size))
+
+    chunks = [np.ascontiguousarray(data[:heavy_size])]
+    for part in np.array_split(data[heavy_size:], n_workers - 1):
+        if len(part) > 0:
+            chunks.append(np.ascontiguousarray(part))
+    return chunks
+
+
 def _init_worker(chunks: list[np.ndarray]) -> None:
     """Pool initializer that stores dataset chunks once per worker process."""
     global _WORKER_CHUNKS
@@ -104,6 +124,7 @@ def run_multicore_kmeans(
     n_workers: int | None = None,
     chunk_size: int = 10_000,
     scheduling: str = "static",
+    load_balancing: str = "balanced",
     max_iter: int = 300,
     tol: float = 1e-4,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
@@ -130,13 +151,20 @@ def run_multicore_kmeans(
         raise ValueError(
             f"scheduling must be 'static' or 'dynamic', got {scheduling!r}."
         )
+    if load_balancing not in {"balanced", "imbalanced"}:
+        raise ValueError(
+            f"load_balancing must be 'balanced' or 'imbalanced', got {load_balancing!r}."
+        )
 
     if n_workers is None:
         n_workers = os.cpu_count() or 2
     if n_workers <= 0:
         raise ValueError(f"n_workers must be positive, got {n_workers}.")
 
-    chunks = split_into_chunks(data_arr, chunk_size)
+    if load_balancing == "imbalanced":
+        chunks = split_imbalanced_chunks(data_arr, n_workers)
+    else:
+        chunks = split_into_chunks(data_arr, chunk_size)
     n_chunks = len(chunks)
     k, n_features = centers.shape
     effective_tol = compute_effective_tol(data_arr, tol)

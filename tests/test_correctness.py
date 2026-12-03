@@ -14,8 +14,13 @@ from src.data_generator import (
     load_csv_dataset,
 )
 from src.problems.distributed import DistributedKMeans, run_distributed_kmeans
-from src.problems.multicore import run_multicore_kmeans, split_into_chunks
+from src.problems.multicore import (
+    run_multicore_kmeans,
+    split_imbalanced_chunks,
+    split_into_chunks,
+)
 from src.problems.sequential import run_sequential_kmeans
+from src.results_engine import build_experiment_dataframe
 
 
 @pytest.fixture(scope="module")
@@ -219,3 +224,116 @@ def test_distributed_fault_tolerance_recovery() -> None:
     assert event["fault_triggered_at"] >= 0.0
     assert event["failure_detected_at"] >= event["fault_triggered_at"]
     assert event["recovery_completed_at"] >= event["failure_detected_at"]
+
+
+def test_multicore_load_balancing_parity() -> None:
+    """Balanced and imbalanced multicore partitions must produce identical results."""
+    data = generate_dataset(n_samples=10_003, n_features=4, seed=55, n_centers=5)
+    initial_centers = initialize_centers(data, k=5, seed=55)
+
+    imbalanced_chunks = split_imbalanced_chunks(data, n_workers=3)
+    assert len(imbalanced_chunks) == 3
+    assert len(imbalanced_chunks[0]) == 5_001
+    assert sum(len(c) for c in imbalanced_chunks) == 10_003
+
+    seq_res = run_sequential_kmeans(data, initial_centers)
+    balanced_res = run_multicore_kmeans(
+        data,
+        initial_centers,
+        n_workers=3,
+        chunk_size=1_000,
+        scheduling="dynamic",
+        load_balancing="balanced",
+    )
+    imbalanced_res = run_multicore_kmeans(
+        data,
+        initial_centers,
+        n_workers=3,
+        chunk_size=1_000,
+        scheduling="static",
+        load_balancing="imbalanced",
+    )
+
+    for res in (balanced_res, imbalanced_res):
+        assert res.n_iterations == seq_res.n_iterations
+        np.testing.assert_allclose(res.centers, seq_res.centers, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(res.inertia, seq_res.inertia, rtol=1e-11, atol=1e-11)
+
+
+def test_one_million_points_scale_and_parity() -> None:
+    """Verify 1,000,000-point dataset generation and K-Means parity with sklearn."""
+    data = generate_dataset(n_samples=1_000_000, n_features=2, seed=42, n_centers=3)
+    assert data.shape == (1_000_000, 2)
+    initial_centers = initialize_centers(data, k=3, seed=42)
+
+    seq_res = run_sequential_kmeans(data, initial_centers, max_iter=5, tol=1e-4)
+    mc_res = run_multicore_kmeans(
+        data,
+        initial_centers,
+        n_workers=2,
+        chunk_size=250_000,
+        scheduling="static",
+        max_iter=5,
+        tol=1e-4,
+    )
+    sklearn_model = SklearnKMeans(
+        n_clusters=3,
+        init=initial_centers.copy(),
+        n_init=1,
+        max_iter=5,
+        tol=1e-4,
+        algorithm="lloyd",
+    ).fit(data)
+
+    for res in (seq_res, mc_res):
+        assert res.n_iterations == sklearn_model.n_iter_
+        np.testing.assert_allclose(
+            res.centers, sklearn_model.cluster_centers_, rtol=1e-10, atol=1e-10
+        )
+        np.testing.assert_allclose(
+            res.inertia, sklearn_model.inertia_, rtol=1e-10, atol=1e-10
+        )
+
+
+def test_results_engine_baseline_lookup() -> None:
+    """Non-sequential runs with baseline_time=0.0 must use matching Sequential mean."""
+    records = [
+        {
+            "mode": "multicore",
+            "scheduling": "static",
+            "n_samples": 10_000,
+            "n_features": 4,
+            "k": 5,
+            "n_workers": 4,
+            "chunk_size": 1_000,
+            "total_time": 0.5,
+            "baseline_time": 0.0,
+        },
+        {
+            "mode": "sequential",
+            "scheduling": None,
+            "n_samples": 10_000,
+            "n_features": 4,
+            "k": 5,
+            "n_workers": 1,
+            "chunk_size": None,
+            "total_time": 1.8,
+            "baseline_time": 0.0,
+        },
+        {
+            "mode": "sequential",
+            "scheduling": None,
+            "n_samples": 10_000,
+            "n_features": 4,
+            "k": 5,
+            "n_workers": 1,
+            "chunk_size": None,
+            "total_time": 2.2,
+            "baseline_time": 0.0,
+        },
+    ]
+    df = build_experiment_dataframe(records)
+    mc_row = df[df["mode"] == "multicore"].iloc[0]
+    # Matching sequential average is (1.8 + 2.2) / 2 = 2.0s -> S(4) = 4.0, E(4) = 1.0
+    assert mc_row["speedup"] == pytest.approx(4.0)
+    assert mc_row["efficiency"] == pytest.approx(1.0)

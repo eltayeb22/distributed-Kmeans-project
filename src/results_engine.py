@@ -80,7 +80,11 @@ def build_experiment_dataframe(records: list[dict[str, Any]]) -> pd.DataFrame:
     efficiencies: list[float] = []
     for _, row in df.iterrows():
         key_tuple = tuple(row[c] for c in group_cols) if group_cols else ()
-        baseline = baselines.get(key_tuple, float(row.get("baseline_time", 0.0)))
+        raw_baseline = row.get("baseline_time", 0.0)
+        row_baseline = 0.0 if pd.isna(raw_baseline) else float(raw_baseline)
+        baseline = (
+            row_baseline if row_baseline > 0.0 else baselines.get(key_tuple, 0.0)
+        )
         if str(row.get("mode", "")).lower() == "sequential":
             sp = 1.0
             eff = 1.0
@@ -88,8 +92,10 @@ def build_experiment_dataframe(records: list[dict[str, Any]]) -> pd.DataFrame:
             sp = compute_speedup(baseline, float(row["total_time"]))
             eff = compute_efficiency(sp, int(row.get("n_workers", 1)))
         else:
-            sp = float(row.get("speedup", 1.0))
-            eff = float(row.get("efficiency", 1.0))
+            raw_sp = row.get("speedup", 0.0)
+            raw_eff = row.get("efficiency", 0.0)
+            sp = 0.0 if pd.isna(raw_sp) else float(raw_sp)
+            eff = 0.0 if pd.isna(raw_eff) else float(raw_eff)
         speedups.append(sp)
         efficiencies.append(eff)
 

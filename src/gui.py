@@ -112,6 +112,7 @@ def _execute_experiment_worker(
                 n_workers = int(config["n_workers"])
                 chunk_size = int(config["chunk_size"])
                 scheduling = str(config["scheduling"])
+                load_balancing = str(config.get("load_balancing", "balanced"))
                 fault_tol = bool(config["simulate_fault_tolerance"])
 
                 if mode_name == "Sequential":
@@ -134,7 +135,10 @@ def _execute_experiment_worker(
                     if not res.cancelled:
                         seq_baseline_time = res.total_time
                 elif mode_name == "Multi-core":
-                    label = f"Multi-core ({scheduling}, rep {rep}/{repetitions})"
+                    label = (
+                        f"Multi-core ({scheduling}, {load_balancing}, "
+                        f"rep {rep}/{repetitions})"
+                    )
                     monitor.begin_run(
                         mode="multicore",
                         n_workers=n_workers,
@@ -148,6 +152,7 @@ def _execute_experiment_worker(
                         n_workers=n_workers,
                         chunk_size=chunk_size,
                         scheduling=scheduling,
+                        load_balancing=load_balancing,
                         max_iter=max_iter,
                         tol=float(config["tol"]),
                         progress_callback=monitor.on_progress,
@@ -183,9 +188,10 @@ def _execute_experiment_worker(
                 run_counter += 1
 
                 if not res.cancelled:
+                    lb_suffix = f" | {load_balancing}" if res.mode == "multicore" else ""
                     run_id = (
                         f"{time.strftime('%H:%M:%S')} | {res.mode} | "
-                        f"w={res.n_workers} | ch={res.chunk_size or '-'} | rep={rep}"
+                        f"w={res.n_workers} | ch={res.chunk_size or '-'}{lb_suffix} | rep={rep}"
                     )
                     record = {
                         "run_id": run_id,
@@ -365,6 +371,13 @@ def _render_configure_tab() -> None:
             disabled=is_running,
         )
 
+        load_balancing = st.radio(
+            "Multi-core Load Balancing",
+            options=["balanced", "imbalanced"],
+            horizontal=True,
+            disabled=is_running,
+        )
+
         simulate_ft = st.toggle(
             "Simulate Worker Failure (Dask Fault Tolerance)",
             value=False,
@@ -437,6 +450,7 @@ def _render_configure_tab() -> None:
             "n_workers": int(n_workers),
             "chunk_size": int(chunk_size),
             "scheduling": scheduling,
+            "load_balancing": load_balancing,
             "repetitions": int(repetitions),
             "max_iter": int(max_iter),
             "tol": float(tol),
