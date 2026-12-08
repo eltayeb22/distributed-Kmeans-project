@@ -37,6 +37,7 @@ class ExperimentMonitor:
         self._end_perf: float | None = None
 
         self._active_mode = "Idle"
+        self._configured_workers = 0
         self._active_workers = 0
         self._completed_tasks = 0
         self._failed_tasks = 0
@@ -101,6 +102,7 @@ class ExperimentMonitor:
             self._end_perf = None
 
             self._active_mode = "Starting"
+            self._configured_workers = 0
             self._active_workers = 0
             self._completed_tasks = 0
             self._failed_tasks = 0
@@ -146,7 +148,10 @@ class ExperimentMonitor:
         """Update active run metadata when starting a mode/repetition."""
         with self._lock:
             self._active_mode = label or mode
-            self._active_workers = n_workers
+            self._configured_workers = max(0, int(n_workers))
+            # Sequential execution has one active process. Parallel backends report
+            # their actually active worker count through progress events.
+            self._active_workers = 1 if mode.lower() == "sequential" else 0
             self._current_iteration = 0
             self._max_iterations = max(1, max_iter)
             self._current_run_index = run_index
@@ -246,6 +251,7 @@ class ExperimentMonitor:
                 "is_running": self._is_running,
                 "elapsed_time": elapsed,
                 "active_mode": self._active_mode,
+                "configured_workers": self._configured_workers,
                 "active_workers": self._active_workers,
                 "completed_tasks": self._completed_tasks,
                 "failed_tasks": self._failed_tasks,
