@@ -234,7 +234,9 @@ def run_multicore_kmeans(
                         "mode": "multicore",
                         "iter_idx": iter_idx,
                         "max_iter": max_iter,
-                        "active_workers": min(n_workers, n_chunks),
+                        # Count distinct worker processes that actually returned
+                        # results for this iteration, rather than configured workers.
+                        "active_workers": len({res["worker_id"] for res in chunk_results}),
                         "completed_tasks_delta": n_chunks,
                         "failed_tasks_delta": 0,
                         "timeline_entries": iter_timeline,
