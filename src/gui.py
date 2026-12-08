@@ -115,6 +115,8 @@ def _execute_experiment_worker(
                 load_balancing = str(config.get("load_balancing", "balanced"))
                 fault_tol = bool(config["simulate_fault_tolerance"])
 
+                timeline_offset = len(monitor.snapshot()["worker_timeline"])
+
                 if mode_name == "Sequential":
                     label = f"Sequential (rep {rep}/{repetitions})"
                     monitor.begin_run(
@@ -218,8 +220,9 @@ def _execute_experiment_worker(
                     }
                     with runner["lock"]:
                         runner["pending_records"].append(record)
-                        if res.worker_timeline:
-                            runner["pending_timelines"][run_id] = res.worker_timeline
+                        run_timeline = res.worker_timeline or snap["worker_timeline"][timeline_offset:]
+                        if run_timeline:
+                            runner["pending_timelines"][run_id] = run_timeline
 
         with runner["lock"]:
             runner["last_status"] = (
@@ -339,10 +342,10 @@ def _render_configure_tab() -> None:
             disabled=is_running,
         )
         repetitions = c_rep.number_input(
-            "Repetitions",
-            min_value=1,
+            "Repetitions (minimum 3 per project requirements)",
+            min_value=3,
             max_value=10,
-            value=1,
+            value=3,
             disabled=is_running,
         )
 
@@ -498,23 +501,24 @@ def _render_live_monitor_body() -> None:
         text=f"Overall Progress: {snap['progress'] * 100:.0f}%",
     )
 
-    m1, m2, m3, m4, m5 = st.columns(5)
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
     m1.metric("Active Mode", str(snap["active_mode"]))
-    m2.metric("Active Workers", int(snap["active_workers"]))
-    m3.metric(
+    m2.metric("Configured Workers", int(snap["configured_workers"]))
+    m3.metric("Active Workers", int(snap["active_workers"]))
+    m4.metric(
         "Tasks (Done / Failed)",
         f"{snap['completed_tasks']} / {snap['failed_tasks']}",
     )
-    m4.metric("Live CPU %", f"{snap['cpu_percent']:.1f}%")
-    m5.metric(
-        "Live RAM / Elapsed",
+    m5.metric("System CPU %", f"{snap['cpu_percent']:.1f}%")
+    m6.metric(
+        "Process-Tree RAM / Elapsed",
         f"{snap['ram_mb']:.1f} MB",
         delta=f"{snap['elapsed_time']:.2f}s",
     )
 
     c_cpu, c_ram = st.columns(2)
     with c_cpu:
-        st.caption("CPU Utilization (%) over Time")
+        st.caption("System-wide CPU Utilization (%) over Time")
         if snap["cpu_history"]:
             cpu_df = pd.DataFrame(snap["cpu_history"]).set_index("elapsed")
             st.line_chart(cpu_df["cpu_percent"], height=220)
