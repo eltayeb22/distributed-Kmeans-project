@@ -134,6 +134,7 @@ class ExperimentMonitor:
             self._thread.join(timeout=1.5)
         with self._lock:
             self._is_running = False
+            self._active_workers = 0
             if self._end_perf is None:
                 self._end_perf = time.perf_counter()
 
