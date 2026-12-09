@@ -337,3 +337,59 @@ def test_results_engine_baseline_lookup() -> None:
     # Matching sequential average is (1.8 + 2.2) / 2 = 2.0s -> S(4) = 4.0, E(4) = 1.0
     assert mc_row["speedup"] == pytest.approx(4.0)
     assert mc_row["efficiency"] == pytest.approx(1.0)
+
+
+def test_monitor_distinguishes_configured_and_active_workers() -> None:
+    """Configured workers are not reported as active before task telemetry arrives."""
+    from src.monitor import ExperimentMonitor
+
+    monitor = ExperimentMonitor(sample_interval=0.05)
+    monitor.start(total_runs=1)
+    monitor.begin_run(mode="multicore", n_workers=4, max_iter=10)
+
+    starting = monitor.snapshot()
+    assert starting["configured_workers"] == 4
+    assert starting["active_workers"] == 0
+
+    monitor.on_progress(
+        {
+            "mode": "multicore",
+            "iter_idx": 0,
+            "max_iter": 10,
+            "active_workers": 2,
+            "completed_tasks_delta": 2,
+            "failed_tasks_delta": 0,
+            "timeline_entries": [
+                {
+                    "iter_idx": 0,
+                    "chunk_idx": 0,
+                    "worker_id": "worker-1",
+                    "start_offset": 0.01,
+                    "end_offset": 0.03,
+                    "duration": 0.02,
+                }
+            ],
+        }
+    )
+    running = monitor.snapshot()
+    assert running["configured_workers"] == 4
+    assert running["active_workers"] == 2
+    assert running["completed_tasks"] == 2
+    assert len(running["worker_timeline"]) == 1
+
+    monitor.stop()
+    stopped = monitor.snapshot()
+    assert stopped["active_workers"] == 0
+
+
+def test_monitor_sequential_reports_one_active_worker() -> None:
+    """The sequential baseline is one active execution process."""
+    from src.monitor import ExperimentMonitor
+
+    monitor = ExperimentMonitor(sample_interval=0.05)
+    monitor.start(total_runs=1)
+    monitor.begin_run(mode="sequential", n_workers=1, max_iter=5)
+    snapshot = monitor.snapshot()
+    assert snapshot["configured_workers"] == 1
+    assert snapshot["active_workers"] == 1
+    monitor.stop()
